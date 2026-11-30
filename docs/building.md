@@ -9,7 +9,7 @@ rest of the details.
 `capstone` packages, the pcrecomp toolkit and Visual Studio 2022 with the C++
 x86 tools, and **asks** before installing any of them (`-Yes` installs without
 asking). The toolkit is `..\pcrecomp`, cloned if missing (`PCRECOMP` points
-elsewhere); setup refuses a checkout without the DirectInput `HINSTANCE` shim. It looks for Shogo
+elsewhere); setup refuses a checkout without the DirectInput `HINSTANCE` shim or `gpu3d/d3d6` (pcrecomp #235). It looks for Shogo
 in the usual install folders or asks (`-GameDir DIR`), links it as `game\`,
 relocates the modules, catalogs, lifts and builds `build\shogo.exe`, and
 leaves a `Shogo` shortcut. A rerun skips finished steps; the details are in
@@ -61,7 +61,7 @@ some-folder\
    ```
    Expected: eight `[bind] ... 0 unresolved` lines, then
    `(dry run: mapped and bound; --run enters 0x00467ED0)`.
-7. Play: `build\shogo.exe --run -- +windowed 1 +RGBRast 1`.
+7. Play: `build\shogo.exe --run`.
 
 The usual trip-ups: `python` opening the Microsoft Store (Windows' alias
 placeholder; use `py -3`, or turn the alias off in *Settings > Apps > Advanced
@@ -72,10 +72,9 @@ DirectInput `HINSTANCE` shim (DirectInput then fails and the engine quits at onc
 ## The command line
 
 ```
-build\shogo.exe --run -- +windowed 1 +RGBRast 1 +soundenable 0
-build\shogo.exe --run --key 0x20@25 --key 0x0D@35 --key 0x0D@45 --key 0x0D@55 ^
-    --key 0x0D@65 --key 0x0D@80 --key 0x20@115 --shot 130 ambush.bmp ^
-    -- +windowed 1 +RGBRast 1 +soundenable 0
+build\shogo.exe --run
+build\shogo.exe --run --headless --fps --key 0x20@20 --key 0x0D@27 --key 0x0D@33 --key 0x0D@39 ^
+    --key 0x0D@45 --key 0x0D@55 --key 0x20@75 --key 0x20@95 --shot 112 ambush.bmp
 ```
 
 The second line is the scripted path into the first mission: Space, Enter five
@@ -92,12 +91,22 @@ past the briefing.
 | `--watchdog S` | stop after S seconds and say where every thread was |
 | `--trace-at S` | one second of the native-call trace at S seconds |
 | `--native-trace`, `--callbacks` | one line per call into Windows, or back from it |
-| `--no-16bit` | skip the relaunch under the `16BITCOLOR` compatibility layer |
+| `--classic` | the original renderer: Direct3D's RGB software device at 640x480 (shown through gpu3d) |
+| `--res WxH` | the size the engine draws at (default: the monitor's; headless 1920x1080; `--classic` 640x480) |
+| `--classic-fov` | the game's own field of view (Vert-) instead of Hor+ on a wide screen |
+| `--msaa N` | the 3D's samples a pixel (default 4) |
+| `--headless` | on a desktop of its own that is never shown; the picture offscreen at `--res`, `--key` presses synthetic |
+| `--fps` | the frame rate every 5 s, with what d3d6 did a frame |
+| `--census`, `--census-frame S` | count what the renderer asks of Direct3D ([remaster.md](remaster.md)) |
+| `--profile S` | where the main thread's time goes, from S seconds for 5 |
+| `--fov-ab S FILE` | the same moment with Hor+ and with the game's own field of view |
+| `--fullscreen`, `--windowed`, `--vsync 0\|1`, `--no-pad` | the window (F10 settings, F11 fullscreen) |
 | `-- ...` | everything after goes to the engine as console variables |
 
-The host runs itself again under Windows' "reduced color mode" compatibility
-layer: the renderers only draw 16-bit surfaces, and in a window they take the
-desktop's format.
+The host passes the engine `+windowed 1 +RGBRast 1 +screenwidth W +screenheight H`
+(and `+soundenable 0` when `PCRECOMP_MUTE` is set) ahead of your own engine
+arguments, which win. The 3D goes to the GPU through pcrecomp's `gpu3d/d3d6`
+([remaster.md](remaster.md)).
 
 ## Build options
 

@@ -22,9 +22,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+
+#include <dbghelp.h>
 
 #include "native32.h"
 #include "recomp_trace.h"
+#include "gpu3d/gpu3d.h"
+#include "gpu3d/d3d6.h"
+#include "present/present.h"
 
 /* ---- the guest modules: same bases as tools/rebase.py ------------------ */
 typedef struct {
@@ -187,7 +193,26 @@ static void shim_MessageBoxA(void) {
  * engine's call only reports that Miles is up. */
 static void shim_AIL_startup(void) { g_esp += 4; }
 
+extern int g_census;
+extern DWORD g_census_frame_s;
+void census_attach(void* ddraw);
+
+/* DirectDrawCreate: native32's own (its DirectDraw fixes), then Direct3D 6 on
+ * the GPU (pcrecomp gpu3d/d3d6), then --census's counting layer over it. */
+static void shim_DirectDrawCreate(void) {
+    uint32_t out = MEM32(g_esp + 8);
+    native32_shim("DirectDrawCreate")();
+    if (g_d3d6.log) fprintf(stderr, "[host] DirectDrawCreate: %08X\n", g_eax);
+    if (g_eax == 0 && out && MEM32(out)) {
+        d3d6_attach((void*)(uintptr_t)MEM32(out));
+        census_attach((void*)(uintptr_t)MEM32(out));
+    }
+}
+void census_present(void);
+void census_report(void);
+
 static native32_shim_t g_shims[] = {
+    { "DirectDrawCreate", shim_DirectDrawCreate },
     { "_AIL_startup@0", shim_AIL_startup },
     { "LoadLibraryA", shim_LoadLibraryA },
     { "FreeLibrary", shim_FreeLibrary },
@@ -394,15 +419,185 @@ static void clip_device(void) {
     *dev = g_dev_vt;
 }
 
+/* --fps: frames a second, every 5 s, from the renderer's present. */
+static int g_fps;
+static void fps_tick(void) {
+    static DWORD t0, n;
+    DWORD now = GetTickCount();
+    if (!t0) t0 = now;
+    n++;
+    if (now - t0 >= 5000) {
+        static d3d6_counts c0;
+        d3d6_counts c = g_d3d6_counts;
+        long f = c.frames - c0.frames ? c.frames - c0.frames : 1;
+        printf("[fps] %.1f  (a frame: %ld draws, %ld triangles, %ld uploads, %ld 2D layers, %.1f ms in d3d6; %ld blits, %.1f ms)\n",
+               n * 1000.0 / (now - t0), (c.draws - c0.draws) / f, (c.tris - c0.tris) / f,
+               (c.uploads - c0.uploads) / f, (c.layers - c0.layers) / f, (c.us - c0.us) / 1000.0 / f,
+               (c.blits - c0.blits) / f, (c.blit_us - c0.blit_us) / 1000.0 / f);
+        c0 = c;
+        t0 = now;
+        n = 0;
+    }
+}
+
+/* ---- the window: pcrecomp's presenter -------------------------------------
+ * The engine's window goes to present_attach at the first frame: F10's menu,
+ * F11 and Alt+Enter, its place and size and the ini. gpu3d (through d3d6)
+ * draws into it at its size; under the presenter's procedure, ours tells d3d6
+ * when the size changed. Headless, there is no window to show. */
+present_hooks present_title = {
+    .name = "Shogo: Mobile Armor Division", .section = "shogo", .shape_w = 16, .shape_h = 9,
+};
+static WNDPROC g_game_proc;
+static HWND g_wnd;
+static int g_headless;   /* --headless */
+static LRESULT CALLBACK host_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_SIZE && wp != SIZE_MINIMIZED) d3d6_resized();
+    if (m == WM_ERASEBKGND) return 1;   /* the swap chain covers it */
+    return CallWindowProcA(g_game_proc, h, m, wp, lp);
+}
+static void attach_window(void) {
+    static int tried;
+    if (tried || g_headless) return;
+    HWND w = FindWindowA("LithTech", NULL);
+    if (!w) return;
+    tried = 1;
+    g_wnd = w;
+    g_d3d6.hwnd = w;
+    RECT wa, r;   /* the first size: 16:9 at 85% of the work area (then the ini's) */
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    int ch = (wa.bottom - wa.top) * 85 / 100;
+    if (ch * 16 / 9 > (wa.right - wa.left) * 85 / 100) ch = (wa.right - wa.left) * 85 / 100 * 9 / 16;
+    SetRect(&r, 0, 0, ch * 16 / 9, ch);
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    SetWindowLongA(w, GWL_STYLE, WS_OVERLAPPEDWINDOW | (GetWindowLongA(w, GWL_STYLE) & WS_VISIBLE));
+    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_FRAMECHANGED);
+    g_game_proc = (WNDPROC)SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)host_wndproc);
+    present_attach(w);
+    g_gpu3d.vsync = g_present.vsync;
+    GetClientRect(w, &r);
+    printf("[host] the window: %dx%d (F10 settings, F11 fullscreen)\n", (int)r.right, (int)r.bottom);
+}
+
+/* The pad, as the keys of Shogo's default controls (autoexec.cfg's
+ * rangebinds), pressed for real (SendInput: the engine reads DirectInput)
+ * while the window is in front. Sticks are digital: past half, the key is
+ * down. --no-pad turns it off. */
+extern int present_pad_on;
+static void pad_key(int sc, int down) {   /* a DIK code; 0x80 is an extended key */
+    INPUT in;
+    memset(&in, 0, sizeof in);
+    in.type = INPUT_KEYBOARD;
+    in.ki.wScan = (WORD)(sc & 0x7F);
+    in.ki.dwFlags = KEYEVENTF_SCANCODE | (sc & 0x80 ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP);
+    SendInput(1, &in, sizeof in);
+}
+static void pad_tick(void) {
+    static uint8_t held[256];
+    uint8_t want[256] = { 0 };
+    present_pad p;
+    if (!g_wnd || !present_pad_on || !present_pad_read(&p)) memset(&p, 0, sizeof p);
+    unsigned b = p.buttons;
+    if (p.ly < -0.5f || b & PRESENT_PAD_UP) want[0xC8] = 1;      /* Forward: Up */
+    if (p.ly > 0.5f || b & PRESENT_PAD_DOWN) want[0xD0] = 1;      /* Backward: Down */
+    if (p.lx < -0.5f) want[0x33] = 1;                              /* StrafeLeft: , */
+    if (p.lx > 0.5f) want[0x34] = 1;                               /* StrafeRight: . */
+    if (p.rx < -0.4f || b & PRESENT_PAD_LEFT) want[0xCB] = 1;     /* Left */
+    if (p.rx > 0.4f || b & PRESENT_PAD_RIGHT) want[0xCD] = 1;     /* Right */
+    if (p.ry < -0.5f) want[0xC9] = 1;                              /* LookUp: PgUp */
+    if (p.ry > 0.5f) want[0xD1] = 1;                               /* LookDown: PgDn */
+    if (p.rt > 0.3f) want[0x1D] = 1;                               /* Fire: Ctrl */
+    if (p.lt > 0.3f) want[0x2A] = 1;                               /* Speed: Shift */
+    if (b & PRESENT_PAD_A) want[0x39] = want[0x1C] = 1;            /* Jump: Space; Enter in the menus */
+    if (b & PRESENT_PAD_B) want[0x2E] = 1;                         /* Duck: C */
+    if (b & PRESENT_PAD_X) want[0x2F] = 1;                         /* VehicleModeToggle: V */
+    if (b & PRESENT_PAD_LB) want[0x1A] = 1;                        /* PrevWeapon: [ */
+    if (b & PRESENT_PAD_RB) want[0x1B] = 1;                        /* NextWeapon: ] */
+    if (b & PRESENT_PAD_START) want[0x01] = 1;                     /* Esc */
+    if (b & PRESENT_PAD_BACK) want[0x0F] = 1;                      /* FragCount: Tab */
+    for (int k = 0; k < 256; k++)
+        if (want[k] != held[k]) pad_key(k, want[k]), held[k] = want[k];
+}
+
 static void hook_present(void) {
+    attach_window();
+    pad_tick();
     sub_10116A50();
-    clip_device();
+    census_present();
+    if (g_fps) fps_tick();
     LONG i = g_shot_due;
+    if (g_d3d6.gpu) {
+        /* the GPU picture, at its full size: the next one presented */
+        if (i >= 0 && gpu3d_ready()) gpu3d_shot(g_shot_file[i]), InterlockedExchange(&g_shot_due, -1);
+        return;
+    }
+    clip_device();
     if (i >= 0 && shot_surface(g_shot_file[i], D3D_BACK_SURFACE, NULL)) InterlockedExchange(&g_shot_due, -1);
 }
 
+/* Hor+. The shell sets each camera's field of view as fovX = 90 degrees and
+ * fovY = fovX * height / width of the camera's rectangle (CSHELL
+ * 0x1023891E), and the engine projects x by fovX alone and y by fovY alone
+ * (--fov-ab: the four combinations of one moment). On a screen wider than
+ * 4:3 that keeps the 90 degrees across and loses picture above and below
+ * (Vert-). The engine's SetCameraFOV (ILTClient +0x2B8, cdecl: camera, fovX,
+ * fovY) gets both widened by the screen's shape over 4:3 instead: fovY back
+ * to what the 4:3 game had (a letterboxed cutscene camera's too), and fovX's
+ * tangent by the same factor. --classic-fov skips it. */
+#define SET_CAMERA_FOV 0x00409C50u
+void sub_00409C50(void);
+static int g_hor_plus = 1;
+static float g_screen_aspect = 4.0f / 3.0f;   /* the engine's screen: --res */
+static struct { uint32_t cam; float fx, fy; } g_cams[8];
+static void hook_fov(void) {
+    float* fx = (float*)(uintptr_t)(g_esp + 8);
+    float* fy = (float*)(uintptr_t)(g_esp + 12);
+    float a = g_screen_aspect;                 /* the screen's width / height */
+    uint32_t cam = MEM32(g_esp + 4);
+    for (int i = 0; i < 8; i++)                /* for --fov-ab: the game's own values */
+        if (!g_cams[i].cam || g_cams[i].cam == cam) { g_cams[i].cam = cam, g_cams[i].fx = *fx, g_cams[i].fy = *fy; break; }
+    float fx0 = *fx, fy0 = *fy;
+    if (g_hor_plus && a > 4.0f / 3.0f + 0.01f) {
+        *fy = *fy * a * 0.75f;
+        *fx = 2.0f * atanf(tanf(*fx * 0.5f) * a * 0.75f);
+    }
+    {
+        static int n;
+        if (n++ < 6) printf("[fov] camera %08X: %.4f %.4f -> %.4f %.4f\n", cam, fx0, fy0, *fx, *fy);
+    }
+    sub_00409C50();
+}
+
+/* --fov-ab S FILE: at S seconds the same moment four ways, the cameras'
+ * fields set directly: FILE-<fovX>-<fovY>.bmp for fovX 90 or the Hor+ one and
+ * fovY the game's own or the 4:3 one (how the projection was worked out). */
+static DWORD g_fov_ab;
+static char g_fov_ab_file[MAX_PATH];
+static void fov_set(float fxk, int fy43) {
+    for (int i = 0; i < 8 && g_cams[i].cam; i++) {
+        float fx = g_cams[i].fx, fy = g_cams[i].fy, a = g_screen_aspect;
+        float wide = 2.0f * atanf(tanf(fx * 0.5f) * a * 0.75f);
+        *(float*)(uintptr_t)(g_cams[i].cam + 0x138) = fxk ? wide : fx;   /* where SetCameraFOV keeps them */
+        *(float*)(uintptr_t)(g_cams[i].cam + 0x13C) = fy43 ? fy * a * 0.75f : fy;
+    }
+}
+static DWORD WINAPI fov_ab(LPVOID unused) {
+    char f[MAX_PATH + 32];
+    (void)unused;
+    Sleep(g_fov_ab * 1000);
+    for (int k = 0; k < 4; k++) {
+        fov_set((float)(k & 1), k >> 1);
+        Sleep(300);
+        _snprintf(f, sizeof f, "%s-%s-%s.bmp", g_fov_ab_file, k & 1 ? "xwide" : "x90", k >> 1 ? "y43" : "ygame");
+        gpu3d_shot(f);
+        Sleep(300);
+    }
+    fov_set(g_hor_plus ? 1.0f : 0.0f, g_hor_plus);
+    return 0;
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t va) {
-    return va == D3D_PRESENT ? hook_present : NULL;
+    return va == D3D_PRESENT ? hook_present : va == SET_CAMERA_FOV ? hook_fov : NULL;
 }
 
 static DWORD WINAPI shot_thread(LPVOID unused) {
@@ -421,6 +616,9 @@ static DWORD WINAPI shot_thread(LPVOID unused) {
 /* --key VK@S: a key press sent to the game window at S seconds (DirectInput
  * reads the real keyboard, so it goes in through SendInput). */
 static struct { WORD vk; DWORD at; } g_keys[64];
+/* How long a --key is held: across a few frames, since DirectInput is read
+ * once a frame, and the software rasteriser draws three or four a second. */
+static DWORD g_key_hold = 1000;
 static int g_nkeys;
 
 static DWORD WINAPI key_thread(LPVOID unused) {
@@ -431,6 +629,29 @@ static DWORD WINAPI key_thread(LPVOID unused) {
         if (at > now) Sleep(at - now);
         HWND w = NULL;
         EnumWindows(find_window, (LPARAM)&w);
+        /* run from ssh, the engine's window stays hidden: it is still the one */
+        if (!w) w = FindWindowA("LithTech", NULL);
+        if (g_headless) {
+            /* The private desktop has no keyboard: DirectInput reads native32's
+             * synthetic one, the menus a posted WM_KEYDOWN. */
+            UINT sc = MapVirtualKeyA(g_keys[i].vk, 0);
+            DWORD ext = (g_keys[i].vk >= VK_PRIOR && g_keys[i].vk <= VK_DOWN) || g_keys[i].vk == VK_INSERT ||
+                        g_keys[i].vk == VK_DELETE;
+            LPARAM lp = 1 | ((LPARAM)sc << 16) | (ext ? 1 << 24 : 0);
+            if (i == 0 && w) {
+                char cls[64] = "", title[64] = "";
+                GetClassNameA(w, cls, sizeof cls);
+                GetWindowTextA(w, title, sizeof title);
+                printf("[key] to window %p class %s \"%s\"\n", (void*)w, cls, title);
+            }
+            native32_input_key((int)(sc | (ext ? 0x80 : 0)), 1);
+            if (w) PostMessageA(w, WM_KEYDOWN, g_keys[i].vk, lp);
+            Sleep(g_key_hold);
+            native32_input_key((int)(sc | (ext ? 0x80 : 0)), 0);
+            if (w) PostMessageA(w, WM_KEYUP, g_keys[i].vk, lp | 0xC0000000);
+            printf("[key] 0x%02X at %lu ms (synthetic)\n", g_keys[i].vk, GetTickCount() - t0);
+            continue;
+        }
         if (w && GetForegroundWindow() != w) {
             /* Windows lets a background process take the foreground only
              * from inside the foreground thread's input queue. */
@@ -456,11 +677,58 @@ static DWORD WINAPI key_thread(LPVOID unused) {
         LPARAM lp = 1 | ((LPARAM)in[0].ki.wScan << 16) | (ext ? 1 << 24 : 0);
         SendInput(1, &in[0], sizeof(INPUT));
         if (w) PostMessageA(w, WM_KEYDOWN, g_keys[i].vk, lp);
-        Sleep(250);   /* held across a few frames: DirectInput is polled once a frame */
+        Sleep(g_key_hold);   /* held across a few frames: DirectInput is polled once a frame */
         SendInput(1, &in[1], sizeof(INPUT));
         if (w) PostMessageA(w, WM_KEYUP, g_keys[i].vk, lp | 0xC0000000);
         printf("[key] 0x%02X at %lu ms%s\n", g_keys[i].vk, GetTickCount() - t0,
                GetForegroundWindow() == w ? "" : " (the window is not in front)");
+    }
+    return 0;
+}
+
+/* --profile S: where the main thread's time goes, from S seconds for 5: its
+ * instruction pointer sampled every tick (Sleep(1)) and named from the pdb
+ * (DbgHelp), the top 30: a lifted sub_, the runtime, or a Windows DLL. */
+static DWORD g_profile_at;
+static HANDLE g_main_thread;
+static DWORD WINAPI profile(LPVOID unused) {
+    enum { N = 4096 };
+    static char name[N][64];
+    static uint32_t hits[N];
+    int n = 0, total = 0;
+    (void)unused;
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+    SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    Sleep(g_profile_at * 1000);
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 5000; Sleep(1), total++) {
+        CONTEXT c;
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (SuspendThread(g_main_thread) == (DWORD)-1) break;
+        BOOL ok = GetThreadContext(g_main_thread, &c);
+        ResumeThread(g_main_thread);
+        if (!ok) continue;
+        char buf[sizeof(SYMBOL_INFO) + 64], nm[64];
+        SYMBOL_INFO* si = (SYMBOL_INFO*)buf;
+        DWORD64 off;
+        IMAGEHLP_MODULE64 mi;
+        memset(buf, 0, sizeof buf);
+        si->SizeOfStruct = sizeof(SYMBOL_INFO), si->MaxNameLen = 63;
+        mi.SizeOfStruct = sizeof mi;
+        if (SymFromAddr(GetCurrentProcess(), c.Eip, &off, si)) _snprintf(nm, sizeof nm, "%s", si->Name);
+        else if (SymGetModuleInfo64(GetCurrentProcess(), c.Eip, &mi)) _snprintf(nm, sizeof nm, "%s!?", mi.ModuleName);
+        else _snprintf(nm, sizeof nm, "%08lX", c.Eip);
+        nm[63] = 0;
+        int i;
+        for (i = 0; i < n && strcmp(name[i], nm); i++) ;
+        if (i == n && n < N) strcpy(name[n++], nm);
+        if (i < N) hits[i]++;
+    }
+    for (int k = 0; k < 30; k++) {
+        int b = -1;
+        for (int i = 0; i < n; i++) if (hits[i] && (b < 0 || hits[i] > hits[b])) b = i;
+        if (b < 0) break;
+        printf("[profile] %5.1f%%  %s\n", hits[b] * 100.0 / total, name[b]);
+        hits[b] = 0;
     }
     return 0;
 }
@@ -504,33 +772,11 @@ static DWORD WINAPI watchdog(LPVOID unused) {
     fprintf(stderr, "\n[watchdog] %lu s: in sub_%08X (%s), last native call %s, %u indirect calls\n",
             g_watchdog_s, g_cur_func, module_of(g_cur_func), g_cur_import, g_icall_count);
     native32_dump_icalls(8);
+    census_report();
     recomp_trace_flush();
     fflush(stderr);
     TerminateProcess(GetCurrentProcess(), 4);
     return 0;
-}
-
-/* The renderers draw 16-bit surfaces only ("Unknown DirectDraw surface
- * format" on a 32-bit desktop), and windowed their surfaces take the
- * desktop's format. Windows' own "reduced color mode" compatibility layer
- * gives this process a 16-bit DirectDraw, but it is read at process start:
- * so the host runs itself again with it set. --no-16bit skips that. */
-static int relaunch_16bit(void) {
-    char layer[256] = "";
-    /* A marker of our own: Windows takes __COMPAT_LAYER out of the
-     * environment it hands the child, so it cannot say "already done". */
-    if (GetEnvironmentVariableA("SHOGO_RECOMP_CHILD", NULL, 0)) return -1;
-    SetEnvironmentVariableA("SHOGO_RECOMP_CHILD", "1");
-    GetEnvironmentVariableA("__COMPAT_LAYER", layer, sizeof layer);
-    strcat_s(layer, sizeof layer, layer[0] ? " 16BITCOLOR" : "16BITCOLOR");
-    SetEnvironmentVariableA("__COMPAT_LAYER", layer);
-    STARTUPINFOA si = { sizeof si };
-    PROCESS_INFORMATION pi;
-    DWORD rc = 1;
-    if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return -1;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    GetExitCodeProcess(pi.hProcess, &rc);
-    return (int)rc;
 }
 
 int main(int argc, char** argv) {
@@ -540,15 +786,33 @@ int main(int argc, char** argv) {
     setvbuf(stderr, NULL, _IONBF, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
     {
-        int no16 = 0, rc;
-        for (int i = 1; i < argc; i++) no16 |= !strcmp(argv[i], "--no-16bit");
-        for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--run") && !no16 && (rc = relaunch_16bit()) >= 0) return rc;
+        int rc;
+        for (int i = 1; i < argc; i++) g_headless |= !strcmp(argv[i], "--headless");
+        /* --headless: on a desktop of its own that is never shown (a test VM,
+         * an RDP session): no window reaches anyone's screen, and the picture
+         * is drawn offscreen (--res). */
+        if (g_headless && (rc = native32_headless()) >= 0) return rc;
     }
+    int res_w = 0, res_h = 0;
+    present_load_settings();   /* the ini beside the program; the command line wins */
     for (int i = 1; i < argc; i++) {
         int n = recomp_trace_arg(argc, argv, i);
         if (n) { i += n - 1; continue; }
+        if (present_arg(argc, argv, &i)) continue;   /* --fullscreen, --windowed, --vsync 0|1, --no-pad */
         if (!strcmp(argv[i], "--run")) run = 1;
-        else if (!strcmp(argv[i], "--no-16bit")) ;
+        else if (!strcmp(argv[i], "--headless")) ;
+        else if (!strcmp(argv[i], "--classic")) g_d3d6.gpu = 0;
+        else if (!strcmp(argv[i], "--classic-fov")) g_hor_plus = 0;
+        else if (!strcmp(argv[i], "--d3d6-log")) g_d3d6.log = 1;
+        else if (!strcmp(argv[i], "--fov-ab") && i + 2 < argc) {
+            g_fov_ab = strtoul(argv[++i], NULL, 0);
+            GetFullPathNameA(argv[++i], MAX_PATH, g_fov_ab_file, NULL);
+        }
+        else if (!strcmp(argv[i], "--res") && i + 1 < argc && sscanf(argv[++i], "%dx%d", &res_w, &res_h) == 2) ;
+        else if (!strcmp(argv[i], "--msaa") && i + 1 < argc) g_gpu3d.msaa = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--census")) g_census = 1;
+        else if (!strcmp(argv[i], "--census-frame") && i + 1 < argc) g_census = 1, g_census_frame_s = strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--fps")) g_fps = 1;
         else if (!strcmp(argv[i], "--game") && i + 1 < argc) game = argv[++i];
         else if (!strcmp(argv[i], "--rebased") && i + 1 < argc) strcpy_s(rebased, sizeof rebased, argv[++i]);
         else if (!strcmp(argv[i], "--watchdog") && i + 1 < argc) g_watchdog_s = strtoul(argv[++i], NULL, 0);
@@ -564,6 +828,7 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--native-trace")) native32_trace_native = 1;
         else if (!strcmp(argv[i], "--trace-at") && i + 1 < argc) g_trace_at = strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) g_profile_at = strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--callbacks")) native32_trace_callbacks = 1;
         else if (!strcmp(argv[i], "--")) {
             for (i++; i < argc; i++) {
@@ -573,12 +838,39 @@ int main(int argc, char** argv) {
         } else {
             printf("usage: shogo [--run] [--game game] [--rebased work\\rebased] [--watchdog S]\n"
                    "             [--shot S FILE.bmp] [--key VK@S] [--native-trace] [--callbacks]\n"
+                   "             [--classic] [--classic-fov] [--headless] [--res WxH] [--msaa N] [--fps]\n"
+                   "             [--census] [--census-frame S]\n"
                    "             [-- engine arguments, e.g. +windowed 1]\n");
             recomp_trace_help();
             return argv[i][1] == 'h' || argv[i][2] == 'h' ? 0 : 1;
         }
     }
     GetFullPathNameA(game, MAX_PATH, g_game_dir, NULL);
+    /* The engine draws at --res, else (the remaster) the first window's size,
+     * Hor+; --classic keeps its 640x480. It takes a windowed size only from
+     * DirectDraw's mode list, so d3d6 lists this one. Headless, the picture is that
+     * size too, offscreen. Muted runs (PCRECOMP_MUTE) start with no sound. */
+    if (!res_w || !res_h) {
+        /* The first window's size: 16:9 at 85% of the work area. */
+        RECT wa;
+        SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+        res_h = (wa.bottom - wa.top) * 85 / 100;
+        if (res_h * 16 / 9 > (wa.right - wa.left) * 85 / 100) res_h = (wa.right - wa.left) * 85 / 100 * 9 / 16;
+        res_h &= ~7, res_w = (res_h * 16 / 9) & ~7;
+        if (g_headless) res_w = 1920, res_h = 1080;
+        if (!g_d3d6.gpu || res_h < 480) res_w = 640, res_h = 480;
+    }
+    if (g_headless) g_d3d6.offscreen_w = res_w, g_d3d6.offscreen_h = res_h;
+    g_d3d6.mode_w = res_w, g_d3d6.mode_h = res_h;
+    g_screen_aspect = (float)res_w / (float)res_h;
+    {
+        char eng[256];
+        _snprintf(eng, sizeof eng - 1, " +windowed 1 +RGBRast 1 +screenwidth %d +screenheight %d%s", res_w, res_h,
+                  GetEnvironmentVariableA("PCRECOMP_MUTE", NULL, 0) ? " +soundenable 0" : "");
+        eng[sizeof eng - 1] = 0;
+        memmove(tail + strlen(eng), tail, strlen(tail) + 1);   /* the command line's own come after: they win */
+        memcpy(tail, eng, strlen(eng));
+    }
     /* What Shogo.exe (the launcher) passes, the 2.2 rezzes last so they win. */
     _snprintf(g_guest_cmdline, sizeof g_guest_cmdline - 1,
               "\"%s\\Client.exe\" -rez SHOGO.REZ -rez SOUND.REZ -rez ShogoP.rez -rez ShogoP2.rez"
@@ -623,6 +915,12 @@ int main(int argc, char** argv) {
     if (g_watchdog_s) CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
     if (g_shots) CloseHandle(CreateThread(NULL, 0, shot_thread, NULL, 0, NULL));
     if (g_trace_at) CloseHandle(CreateThread(NULL, 0, trace_window, NULL, 0, NULL));
+    if (g_fov_ab) CloseHandle(CreateThread(NULL, 0, fov_ab, NULL, 0, NULL));
+    if (g_profile_at) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS);
+        CloseHandle(CreateThread(NULL, 0, profile, NULL, 0, NULL));
+    }
     if (g_nkeys) CloseHandle(CreateThread(NULL, 0, key_thread, NULL, 0, NULL));
     if (!attach(g_exe)) return 1;
     printf("  entering 0x%08X\n\n", entry);

@@ -24,13 +24,18 @@ include(${PCRECOMP}/cmake/pcrecomp_gen.cmake)
 
 add_executable(shogo
   src/runtime/host.c
+  src/runtime/census.c
   ${PCRECOMP}/runtime/native32/native32.c
   ${PCRECOMP}/runtime/recomp32/image_loader.c
   ${PCRECOMP}/runtime/recomp32/recomp_trace.c
 )
+include(${PCRECOMP}/cmake/pcrecomp_gpu3d.cmake)
+pcrecomp_gpu3d(shogo)         # the 3D on Direct3D 11 (gpu3d/d3d6)
+include(${PCRECOMP}/cmake/pcrecomp_present.cmake)
+pcrecomp_present(shogo)       # the window: F10, F11, the ini, the pad
 pcrecomp_gen_sources(shogo)   # /Od; -DPCRECOMP_GEN_OPT=ON for the build type's /O2
 target_include_directories(shogo PRIVATE
-  src/runtime src/recomp/gen ${PCRECOMP}/runtime/native32 ${PCRECOMP}/runtime/recomp32)
+  src/runtime src/recomp/gen ${PCRECOMP}/runtime ${PCRECOMP}/runtime/native32 ${PCRECOMP}/runtime/recomp32)
 target_compile_definitions(shogo PRIVATE RECOMP_RETADDR=0u _CRT_SECURE_NO_WARNINGS
                                      RECOMP_FLAT_MEMORY RECOMP_LOCAL_REGS)
 # Linked high and not relocatable, so the guest's 0x00400000 and
@@ -39,8 +44,8 @@ target_compile_definitions(shogo PRIVATE RECOMP_RETADDR=0u _CRT_SECURE_NO_WARNIN
 target_link_options(shogo PRIVATE /BASE:0x60000000 /FIXED:NO /DYNAMICBASE:NO
                                  /NXCOMPAT /LARGEADDRESSAWARE /STACK:0x1000000
                                  /MANIFESTUAC:NO)
-set_source_files_properties(src/runtime/host.c PROPERTIES COMPILE_OPTIONS "/W3")
-target_link_libraries(shogo PRIVATE user32 gdi32 kernel32 winmm)
+set_source_files_properties(src/runtime/host.c src/runtime/census.c PROPERTIES COMPILE_OPTIONS "/W3")
+target_link_libraries(shogo PRIVATE user32 gdi32 kernel32 winmm dxguid dbghelp)
 
 option(SHOGO_TRACE "record a ring buffer of lifted function entries" OFF)
 if(SHOGO_TRACE)

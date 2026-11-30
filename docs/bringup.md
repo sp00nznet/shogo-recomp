@@ -102,8 +102,28 @@ right after the renderer's present (which the engine calls through the
 renderer's function table, so the host wraps it in `recomp_lookup_manual`):
 any other moment catches the frame half drawn, without the menu text.
 
+## 9. The remaster (2026-11-29)
+
+The 3D went to the GPU ([remaster.md](remaster.md)), and with it three
+earlier fixes changed:
+
+- **No `16BITCOLOR` relaunch.** pcrecomp's `gpu3d/d3d6` makes every surface
+  created without a pixel format 5-6-5 (the back buffer and the 2D surfaces
+  alike), and the picture is presented by gpu3d, so the desktop's depth no
+  longer matters. Making only the back buffer 5-6-5 was not enough: the 2D
+  surfaces then took the desktop's 32 bits, and the menu text never blitted.
+- **Headless runs.** On a desktop of its own the engine's window stays hidden
+  (started from ssh), so `--key` finds it by class (`LithTech`); DirectInput
+  reads native32's synthetic keyboard there.
+- **The debugging `printf`s** spliced into the generated C (below) were still
+  in the local lift; with stdout a file they took most of every frame (97% of
+  the title screen's samples were `NtWriteFile`). They are gone again; a lift
+  never had them.
+
 ## Debugging aids
 
 The renderer (`sub_10110200`) and the engine console (`sub_00416000`) print
 nowhere. During bring-up a `printf` was spliced into the start of both in the
-generated C; that is how the messages quoted above were read.
+generated C; that is how the messages quoted above were read. Take them out
+again before measuring anything (section 9). `--profile S` samples the main
+thread's instruction pointer and names it from the pdb.

@@ -6,12 +6,13 @@ native C. LithTech is split across modules, and every one that runs
 Monolith's code (`Client.exe`, the `d3d.ren` and `soft.ren` renderers,
 `server.dll`, and the game DLLs inside `SHOGOP3.REZ`) is lifted to C and
 linked into one 32-bit host that calls the real DirectDraw, Direct3D,
-DirectInput and Miles. No emulator, no wrapper DLLs.
+DirectInput and Miles. No emulator, no wrapper DLLs. The 3D is drawn on the GPU (Direct3D 11) at any
+size, where the original could only find Direct3D's software rasteriser.
 
 Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain, on
 its `main` branch.
 
-![The main menu, drawn by the recompiled engine, game code and renderer](docs/screenshots/main-menu.png)
+![Ambush at 1920x1080 on the GPU, recompiled code throughout](docs/screenshots/remaster-ambush.png)
 
 ## Getting Started
 
@@ -50,10 +51,10 @@ recompiled code.
 | Version recompiled | Shogo 2.2 (`Client.exe` stamp `0x36DFF481`, March 1999) |
 | Lift | 8 modules, 14,567 functions, 0 errors |
 | Host (`build/shogo.exe`, 32-bit, `native32`) | every import bound (dry run: 0 unresolved in all 8 modules) |
-| Renderer | `d3d.ren` on Direct3D's RGB software rasterizer (`+RGBRast 1`), windowed, about 13 frames a second; the hardware path is untested |
+| Renderer | `d3d.ren` on the GPU through pcrecomp's `gpu3d/d3d6` (Direct3D 11): 26-28 frames a second in Ambush at 1920x1080 on an RX 6700; `--classic` is Direct3D's RGB software device (5-6 at 640x480) |
 | Title, main menu, new game, difficulty | work, driven by `--key` |
 | First mission (`01_Ambush`) | loads: the briefing, then in the mech with the HUD, squadmates and radio chatter |
-| Playing it (moving, firing) | not tried yet |
+| Playing it (moving, firing) | not tried yet; the pad and keys reach it, a play-through is not done |
 | Sound | Miles; runs so far are muted (`+soundenable 0`) |
 | Setup.cmd | tested from a fresh clone (2026-11-12): it cloned pcrecomp-lithtech, lifted, built and made the shortcut in 5 minutes; the dry run binds all 8 modules |
 | Conformance harness, headless mode | not yet; the dry run is the only automatic check ([docs/testing.md](docs/testing.md)) |
@@ -61,9 +62,33 @@ recompiled code.
 [bringup.md](docs/bringup.md) is the log of each wall and its fix, and
 [ROADMAP.md](ROADMAP.md) what comes next.
 
+## What the remaster adds
+
+| | |
+|---|---|
+| **The 3D on the GPU** | `d3d.ren`'s Direct3D 6 is answered by pcrecomp's `gpu3d/d3d6` on Direct3D 11. In the first mission, on a Radeon RX 6700: 26-28 frames a second at 1920x1080, where Direct3D's RGB software device managed 5-6 at 640x480 |
+| **Any resolution** | the engine draws its 3D, HUD and text at the size you pick (`--res WxH`; by default the window's first size); 2560x1080 and 3840x2160 run too |
+| **Widescreen** | the engine's field of view widened with the screen's shape (`--classic-fov` for the original); the framing is not the 4:3 one yet ([remaster.md](docs/remaster.md#widescreen)) |
+| **The window** | pcrecomp's presenter: resizable, F11 or Alt+Enter for borderless fullscreen, F10 for settings, its size and place remembered in `shogo.ini` |
+| **The pad** | an Xbox pad plays with Shogo's default controls (`--no-pad` to turn it off) |
+| **No reduced-colour relaunch** | the 16-bit surfaces the renderer needs are made 16-bit directly, on a 32-bit desktop |
+| **`--classic`** | the original renderer (the RGB device, 640x480), shown in the same window |
+
+How it works, what the renderer calls, and how it was measured:
+**[docs/remaster.md](docs/remaster.md)**.
+
 ## Screenshots
 
-Real output of `build\shogo.exe --run ... --shot`, recompiled code throughout:
+Real output of `build\shogo.exe --run ... --shot`, recompiled code throughout.
+The same moment of Ambush with the original software renderer (`--classic`,
+640x480) and on the GPU with the engine at 640x480:
+
+| | |
+|---|---|
+| ![--classic](docs/screenshots/remaster-classic.png) | ![GPU](docs/screenshots/remaster-gpu-640.png) |
+| ![2560x1080](docs/screenshots/remaster-ultrawide.png) | ![In a window, F10](docs/screenshots/remaster-window.png) |
+
+Before the remaster:
 
 | | |
 |---|---|
@@ -75,6 +100,7 @@ Real output of `build\shogo.exe --run ... --shot`, recompiled code throughout:
 
 - [docs/building.md](docs/building.md): the setup script, step by step, the command line, build options
 - [docs/testing.md](docs/testing.md): the dry run and the scripted path into Ambush
+- [docs/remaster.md](docs/remaster.md): the GPU renderer, the census of `d3d.ren`, widescreen, the window, the frame rates
 - [docs/bringup.md](docs/bringup.md): every wall so far and its fix
 - [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md)
 

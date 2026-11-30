@@ -111,9 +111,10 @@ if (-not (Test-Path (Join-Path $Toolkit 'tools\lift\lift32.py'))) {
   if (-not (Ask "  Download it now (git, about 20 MB)?")) { Fail "pcrecomp is required at $Toolkit." }
   Run "Cloning pcrecomp" @('git', 'clone', '--depth', '1', 'https://github.com/sp00nznet/pcrecomp', $Toolkit)
 }
-# The toolkit change this game needs (in pcrecomp main),
-# found by a line it adds.
-$need = @(,@('the DirectInput HINSTANCE shim', 'runtime\native32\native32.c', 'dinput_create'))
+# The toolkit changes this game needs (in pcrecomp main),
+# each found by a line it adds.
+$need = @(@('the DirectInput HINSTANCE shim', 'runtime\native32\native32.c', 'dinput_create'),
+          @('Direct3D 6 on the GPU (gpu3d/d3d6, #235)', 'runtime\gpu3d\d3d6.c', 'd3d6_attach'))
 function Missing { @($need | Where-Object {
   $f = Join-Path $Toolkit $_[1]
   -not ((Test-Path $f) -and (Select-String -Path $f -Pattern $_[2] -SimpleMatch -Quiet)) } | ForEach-Object { $_[0] }) }
@@ -198,7 +199,7 @@ $lnk = Join-Path $Root 'Shogo.lnk'
 $sh = New-Object -ComObject WScript.Shell
 $s = $sh.CreateShortcut($lnk)
 $s.TargetPath = Join-Path $Root 'build\shogo.exe'
-$s.Arguments = '--run -- +windowed 1 +RGBRast 1'
+$s.Arguments = '--run'
 $s.WorkingDirectory = $Root
 $s.IconLocation = (Join-Path $Root 'game\Shogo.exe') + ',0'
 $s.Save()

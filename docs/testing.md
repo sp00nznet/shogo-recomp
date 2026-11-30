@@ -21,16 +21,19 @@ Eight `0 unresolved` lines is a pass.
 ## The scripted path into Ambush
 
 ```
-build\shogo.exe --run --key 0x20@25 --key 0x0D@35 --key 0x0D@45 --key 0x0D@55 ^
-    --key 0x0D@65 --key 0x0D@80 --key 0x20@115 --shot 130 ambush.bmp ^
-    -- +windowed 1 +RGBRast 1 +soundenable 0
+build\shogo.exe --run --headless --fps --key 0x20@20 --key 0x0D@27 --key 0x0D@33 ^
+    --key 0x0D@39 --key 0x0D@45 --key 0x0D@55 --key 0x20@75 --key 0x20@95 --shot 112 ambush.bmp
 ```
 
 Space, Enter five times (single player, new game, normal, past the two intro
-captions), Space past the briefing. `ambush.bmp` should show the mech's HUD in
-the first level, as `docs/screenshots/ambush.png` does. It opens a window, so
-run it through offstage at the console. `--key` reaches a window that is not
-in front (bringup.md sections 6 and 7), and `--shot` reads the renderer's back
-buffer (section 8), since a GDI copy of the screen is black.
+captions), Space past the briefing (twice: the second skips the flyby).
+`ambush.bmp` should show the mech's HUD in the first level, as
+`docs/screenshots/remaster-ambush.png` does. `--headless` runs it on a desktop
+of its own that nothing shows, with the picture drawn offscreen, so it is safe
+over RDP and over ssh on a test VM; its `--key` presses go to native32's
+synthetic DirectInput and are posted to the engine's (hidden) window. `--shot`
+is gpu3d's picture at its full size (`--classic`: the renderer's back buffer,
+640x480). Timings are for the netlab GPU testbox; a slower machine needs
+later keys.
 
 `--watchdog S` stops a stuck run and prints where every thread was.
