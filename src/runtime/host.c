@@ -353,6 +353,9 @@ static void shot(const char* file) {
     RECT on_screen = { o.x, o.y, o.x + rc.right, o.y + rc.bottom };
     if (shot_surface(file, D3D_PRIMARY_SURFACE, &on_screen) || shot_surface(file, D3D_BACK_SURFACE, NULL))
         return;
+    /* Never under --headless: on the hidden desktop this reads the physical
+     * screen (the user's own windows). */
+    if (getenv("NATIVE32_HEADLESS")) { printf("[shot] no surface; screen shots are off under --headless\n"); return; }
     int cw = rc.right, ch = rc.bottom;
     HDC scr = GetDC(NULL), mem = CreateCompatibleDC(scr);
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), cw, ch, 1, 24, BI_RGB } };
