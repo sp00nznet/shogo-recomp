@@ -6,8 +6,7 @@ What Shogo needed, in the order it turned up.
 
 The US CD carries the 1.0 game in plain folders (`Game\`, `Data\SHOGO.REZ`);
 no installer has to run. The last official patch, `shogo_2214_full.zip`
-("Version 2.2", March 1999), is on the CD Gaming 16 magazine disc on
-archive.org (`cd-gaming-16`, `Patches/shogomad/`). Unzipped over the game it
+("Version 2.2", March 1999), came on a magazine cover disc. Unzipped over the game it
 replaces `Client.exe`, `server.dll`, `d3d.ren` and adds `SHOGOP2..4.REZ`.
 
 `Client.exe` is the engine (linked at `0x00400000`, no relocations). Every
